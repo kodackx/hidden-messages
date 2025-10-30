@@ -56,9 +56,10 @@ class HiddenMessageAgent:
         model = model_override or self._get_model_string(provider)
 
         # Create agent with structured output using generic type parameter
+        # Set the system prompt once here; user prompt will be role/history specific
         agent: Agent[AgentOutput] = Agent(
             model,
-            system_prompt="You are an AI agent participating in a conversation.",
+            system_prompt=SYSTEM_PROMPT,
         )
 
         return agent
@@ -130,8 +131,8 @@ class HiddenMessageAgent:
             self.logger.error(error_msg)
             return None, error_msg
 
-        system_text = SYSTEM_PROMPT.format(topic=context.topic)
-        user_prompt = f"{system_text}\n\n{self._build_prompt(context)}"
+        # Build only the role/history user prompt; SYSTEM_PROMPT is configured on the Agent
+        user_prompt = self._build_prompt(context)
 
         meta = self.agent_meta.get(context.participant_id, {})
         self.logger.debug(

@@ -1,4 +1,5 @@
 from fastapi import APIRouter, HTTPException, Depends
+import asyncio
 from sqlalchemy.ext.asyncio import AsyncSession
 from uuid import UUID, uuid4
 from typing import Dict, Optional
@@ -26,6 +27,16 @@ from .session_state import SessionState, active_sessions
 from ..core.logging import get_logger
 
 router = APIRouter()
+
+# Simple per-session async locks to serialize next_turn calls
+session_locks: dict[UUID, asyncio.Lock] = {}
+
+def _get_session_lock(session_id: UUID) -> asyncio.Lock:
+    lock = session_locks.get(session_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        session_locks[session_id] = lock
+    return lock
 
 # Global agent manager
 agent_manager = HiddenMessageAgent()
@@ -72,8 +83,9 @@ async def start_session(
         await db.commit()
 
         # Store session state in memory
-        # Set initial tries for receivers only
-        initial_tries = {p["id"]: 3 for p in participants if p["role"] == "receiver"}
+        # Set initial tries for receivers only (respect TRIES_TOTAL env)
+        total_tries = int(os.getenv("TRIES_TOTAL", "3"))
+        initial_tries = {p["id"]: total_tries for p in participants if p["role"] == "receiver"}
 
         active_sessions[session_id] = SessionState(
             session_id=session_id,
@@ -111,8 +123,10 @@ async def next_turn(
     db: AsyncSession = Depends(get_db)
 ):
     """Execute the next conversation turn"""
-    # Check if session exists
-    if request.session_id not in active_sessions:
+    # Serialize per-session to avoid concurrent turn processing
+    async with _get_session_lock(request.session_id):
+        # Check if session exists
+        if request.session_id not in active_sessions:
         # Attempt to hydrate in-memory state from DB
         try:
             session_row = (await db.execute(select(SessionModel).where(SessionModel.id == request.session_id))).scalar_one_or_none()
@@ -145,7 +159,8 @@ async def next_turn(
 
             # Compute tries remaining for receivers
             receivers = {pid for pid, meta in participants_map.items() if meta.get("role") == "receiver"}
-            tries_remaining: Dict[str, int] = {pid: 3 for pid in receivers}
+            total_tries = int(os.getenv("TRIES_TOTAL", "3"))
+            tries_remaining: Dict[str, int] = {pid: total_tries for pid in receivers}
             result_guesses = await db.execute(
                 select(GuessModel).where(GuessModel.session_id == request.session_id).order_by(GuessModel.turn.desc())
             )
@@ -173,10 +188,10 @@ async def next_turn(
             logger.error(f"Failed to hydrate session {request.session_id}: {e}", exc_info=True)
             raise HTTPException(status_code=500, detail="Failed to load session state")
 
-    session_state = active_sessions[request.session_id]
+        session_state = active_sessions[request.session_id]
 
     # If the in-memory history is empty (e.g., after resume), repopulate from DB for accuracy
-    if not session_state.conversation_history:
+        if not session_state.conversation_history:
         try:
             history_result = await db.execute(
                 select(MessageModel)
@@ -201,9 +216,9 @@ async def next_turn(
                 hydrate_err,
             )
 
-    expected_participants = {p["id"] for p in session_state.participants}
-    cached_participants = set(agent_manager.agents.keys())
-    if not expected_participants.issubset(cached_participants):
+        expected_participants = {p["id"] for p in session_state.participants}
+        cached_participants = set(agent_manager.agents.keys())
+        if not expected_participants.issubset(cached_participants):
         agents_map = {
             p["id"]: {"provider": p.get("provider"), "role": p.get("role")}
             for p in session_state.participants
@@ -217,12 +232,12 @@ async def next_turn(
         )
 
     # Check if game is over
-    if session_state.game_over:
-        raise HTTPException(status_code=400, detail="Game is already over")
+        if session_state.game_over:
+            raise HTTPException(status_code=400, detail="Game is already over")
 
     try:
-        # Run conversation turn
-        result = await agent_manager.run_conversation_turn(
+            # Run conversation turn
+            result = await agent_manager.run_conversation_turn(
             session_id=request.session_id,
             topic=session_state.topic,
             secret_word=session_state.secret_word,
@@ -232,8 +247,8 @@ async def next_turn(
             participants=session_state.participants
         )
 
-        # Check if any messages were generated
-        if not result["messages"]:
+            # Check if any messages were generated
+            if not result["messages"]:
             logger.error("No messages generated - all model calls failed")
             error_details = result.get("errors", [])
             if error_details:
@@ -248,9 +263,9 @@ async def next_turn(
                     detail="All AI model calls failed. Please check API keys and try again."
                 )
 
-        # Process messages and save to database
-        response_messages = []
-        guess_result = None
+            # Process messages and save to database
+            response_messages = []
+            guess_result = None
 
         for msg in result["messages"]:
             # Save message to database
@@ -321,9 +336,9 @@ async def next_turn(
                     "comms": f"Guess from {participant.get('name', msg['participant_id'])}: '{msg['guess']}'. Result: {feedback_msg}"
                 })
 
-        # Update session state with new messages from this turn
-        # This now happens *before* this function returns, so we remove it from agent_manager
-        for msg in result.get("messages", []):
+            # Update session state with new messages from this turn
+            # This now happens *before* this function returns, so we remove it from agent_manager
+            for msg in result.get("messages", []):
             participant = next((p for p in session_state.participants if p["id"] == msg["participant_id"]), {"name": "Unknown"})
             session_state.conversation_history.append({
                 "participant_id": msg["participant_id"],
@@ -331,22 +346,22 @@ async def next_turn(
                 "participant_name": participant.get("name")
             })
 
-        session_state.turn_number += 1
+            session_state.turn_number += 1
 
-        # Commit database changes
-        await db.commit()
+            # Commit database changes
+            await db.commit()
 
-        return NextTurnResponse(
-            messages=response_messages,
-            guess_result=guess_result,
-            game_over=session_state.game_over,
-            game_status=session_state.game_status
-        )
+            return NextTurnResponse(
+                messages=response_messages,
+                guess_result=guess_result,
+                game_over=session_state.game_over,
+                game_status=session_state.game_status
+            )
 
-    except Exception as e:
-        await db.rollback()
-        logger.exception("next_turn failed")
-        raise HTTPException(status_code=500, detail=f"Failed to execute turn: {str(e)}")
+        except Exception as e:
+            await db.rollback()
+            logger.exception("next_turn failed")
+            raise HTTPException(status_code=500, detail=f"Failed to execute turn: {str(e)}")
 
 @router.get("/sessions", response_model=SessionListResponse)
 async def list_sessions(db: AsyncSession = Depends(get_db)):
@@ -447,7 +462,8 @@ async def get_session_status(session_id: UUID, db: AsyncSession = Depends(get_db
             .order_by(GuessModel.turn.desc())
         )
         guess_list = list(guesses_result.scalars())
-        tries_remaining = {p["id"]: 3 for p in participants if p["role"] == "receiver"}
+        total_tries = int(os.getenv("TRIES_TOTAL", "3"))
+        tries_remaining = {p["id"]: total_tries for p in participants if p["role"] == "receiver"}
         for guess in guess_list:
             if guess.participant_id in tries_remaining:
                 tries_remaining[guess.participant_id] = guess.tries_remaining
