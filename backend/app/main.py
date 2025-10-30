@@ -46,9 +46,15 @@ async def startup_event():
     _log.warning("hello world (warning)")
     _log.error("hello world (error)")
     _log.critical("hello world (critical)")
-    async with engine.begin() as conn:
-        # Create tables if they don't exist
-        await conn.run_sync(Base.metadata.create_all)
+    # Create tables automatically only for SQLite/dev. For Postgres, rely on Alembic migrations.
+    try:
+        backend_name = engine.url.get_backend_name() if hasattr(engine, "url") else ""
+    except Exception:
+        backend_name = ""
+
+    if backend_name.startswith("sqlite") or os.getenv("ENABLE_CREATE_ALL", "false").lower() == "true":
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
 
 @app.get("/")
 async def root():
